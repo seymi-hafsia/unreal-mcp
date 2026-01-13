@@ -1,51 +1,73 @@
 #include "UnrealMCPModule.h"
-#include "CoreMinimal.h"
-
+#include "UnrealMCPBridge.h"
 #include "Modules/ModuleManager.h"
-#include "UnrealMCPLog.h"
-#include "UnrealMCPSettings.h"
+#include "EditorSubsystem.h"
+#include "Editor.h"
+#include "HAL/IConsoleManager.h"
 
+#define LOCTEXT_NAMESPACE "FUnrealMCPModule"
+
+// Define log category
 DEFINE_LOG_CATEGORY(LogUnrealMCP);
-
-namespace
-{
-ELogVerbosity::Type ToVerbosity(EUnrealMCPLogLevel Level)
-{
-    switch (Level)
-    {
-    case EUnrealMCPLogLevel::Error:
-        return ELogVerbosity::Error;
-    case EUnrealMCPLogLevel::Warning:
-        return ELogVerbosity::Warning;
-    case EUnrealMCPLogLevel::Display:
-        return ELogVerbosity::Display;
-    case EUnrealMCPLogLevel::Verbose:
-        return ELogVerbosity::Verbose;
-    case EUnrealMCPLogLevel::VeryVerbose:
-        return ELogVerbosity::VeryVerbose;
-    case EUnrealMCPLogLevel::Debug:
-        return ELogVerbosity::Log;
-    case EUnrealMCPLogLevel::Trace:
-        return ELogVerbosity::VeryVerbose;
-    default:
-        return ELogVerbosity::Display;
-    }
-}
-}
 
 void FUnrealMCPModule::StartupModule()
 {
-    if (const UUnrealMCPSettings* Settings = GetDefault<UUnrealMCPSettings>())
-    {
-        LogUnrealMCP.SetVerbosity(ToVerbosity(Settings->LogLevel));
-    }
+	UE_LOG(LogUnrealMCP, Log, TEXT("Unreal MCP Module has started"));
 
-    UE_LOG(LogUnrealMCP, Display, TEXT("Unreal MCP runtime module started"));
+	// Register console commands to start/stop the MCP servers from the editor console
+	IConsoleManager::Get().RegisterConsoleCommand(
+		TEXT("MCP.StartServer"),
+		TEXT("Start the UnrealMCP servers (legacy JSON + MCP listener)"),
+		FConsoleCommandDelegate::CreateLambda([]()
+		{
+			if (GEditor)
+			{
+				if (UUnrealMCPBridge* Bridge = GEditor->GetEditorSubsystem<UUnrealMCPBridge>())
+				{
+					Bridge->StartServer();
+					if (Bridge->IsRunning() || Bridge->IsMCPListenerRunning())
+					{
+						UE_LOG(LogUnrealMCP, Log, TEXT("MCP servers started via console command"));
+					}
+					else
+					{
+						UE_LOG(LogUnrealMCP, Warning, TEXT("MCP servers failed to start; check logs for bind errors or port conflicts"));
+					}
+				}
+				else
+				{
+					UE_LOG(LogUnrealMCP, Warning, TEXT("UnrealMCPBridge subsystem not available"));
+				}
+			}
+		}),
+		ECVF_Default);
+
+	IConsoleManager::Get().RegisterConsoleCommand(
+		TEXT("MCP.StopServer"),
+		TEXT("Stop the UnrealMCP servers"),
+		FConsoleCommandDelegate::CreateLambda([]()
+		{
+			if (GEditor)
+			{
+				if (UUnrealMCPBridge* Bridge = GEditor->GetEditorSubsystem<UUnrealMCPBridge>())
+				{
+					Bridge->StopServer();
+					UE_LOG(LogUnrealMCP, Log, TEXT("MCP servers stopped via console command"));
+				}
+				else
+				{
+					UE_LOG(LogUnrealMCP, Warning, TEXT("UnrealMCPBridge subsystem not available"));
+				}
+			}
+		}),
+		ECVF_Default);
 }
 
 void FUnrealMCPModule::ShutdownModule()
 {
-    UE_LOG(LogUnrealMCP, Display, TEXT("Unreal MCP runtime module shut down"));
+	UE_LOG(LogUnrealMCP, Log, TEXT("Unreal MCP Module has shut down"));
 }
 
-IMPLEMENT_MODULE(FUnrealMCPModule, UnrealMCP)
+#undef LOCTEXT_NAMESPACE
+	
+IMPLEMENT_MODULE(FUnrealMCPModule, UnrealMCP) 

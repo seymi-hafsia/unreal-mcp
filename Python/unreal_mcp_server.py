@@ -4,34 +4,17 @@ Unreal Engine MCP Server
 A simple MCP server for interacting with Unreal Engine.
 """
 
-import argparse
-import hashlib
-import json
 import logging
-import os
-import platform
 import socket
 import sys
-import time
-import uuid
+import json
+import os
+import signal
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import AsyncIterator, Dict, Any, Optional, List
-
-from copy import deepcopy
-
-from mcp.server.fastmcp import FastMCP
-
-from protocol import (
-    ProtocolError,
-    current_timestamp_ms,
-    read_frame,
-    write_frame,
-)
-from observability import init as init_observability, log_event, log_metric
-from dedup import DedupStore
+import threading
+import time
+from typing import AsyncIterator, Dict, Any, Optional
+from fastmcp import FastMCP
 
 # Configure logging with more detailed format
 logging.basicConfig(
@@ -45,494 +28,251 @@ logging.basicConfig(
 logger = logging.getLogger("UnrealMCP")
 
 # Configuration
-UNREAL_HOST = "127.0.0.1"
-UNREAL_PORT = 55557
-SERVER_IDENTITY = "mcp-python/0.2.0"
-
-LOG_DIRECTORY = Path(__file__).resolve().parent / "logs"
-init_observability(LOG_DIRECTORY, enable=True)
-SERVER_START_TIME = time.time()
-DEDUP_STORE = DedupStore()
-
-
-@dataclass
-class EnforcementConfig:
-    allow_write: bool = False
-    dry_run: bool = True
-    allowed_paths: List[str] = None
-
-    def normalized_paths(self) -> List[str]:
-        paths: List[str] = []
-        if self.allowed_paths:
-            for entry in self.allowed_paths:
-                trimmed = entry.strip()
-                if trimmed:
-                    paths.append(trimmed)
-        return paths
-
-
-SERVER_CONFIG = EnforcementConfig()
-
-MUTATING_COMMANDS = {
-    "spawn_actor",
-    "create_actor",
-    "delete_actor",
-    "set_actor_transform",
-    "set_actor_property",
-    "spawn_blueprint_actor",
-    "create_blueprint",
-    "add_component_to_blueprint",
-    "set_component_property",
-    "set_physics_properties",
-    "compile_blueprint",
-    "set_blueprint_property",
-    "set_static_mesh_properties",
-    "set_pawn_properties",
-    "connect_blueprint_nodes",
-    "add_blueprint_get_self_component_reference",
-    "add_blueprint_self_reference",
-    "add_blueprint_event_node",
-    "add_blueprint_input_action_node",
-    "add_blueprint_function_node",
-    "add_blueprint_get_component_node",
-    "add_blueprint_variable",
-    "create_input_mapping",
-    "create_umg_widget_blueprint",
-    "add_text_block_to_widget",
-    "add_button_to_widget",
-    "bind_widget_event",
-    "set_text_block_binding",
-    "add_widget_to_viewport",
-    "sc.status",
-    "sc.checkout",
-    "sc.add",
-    "sc.revert",
-    "sc.submit",
-}
-
-
-def get_server_config() -> EnforcementConfig:
-    return SERVER_CONFIG
-
-
-AUDIT_LOG = Path("logs/audit.jsonl")
-
-
-def _env_bool(name: str) -> Optional[bool]:
-    value = os.getenv(name)
-    if value is None:
-        return None
-    normalized = value.strip().lower()
-    if normalized in {"1", "true", "yes", "on"}:
-        return True
-    if normalized in {"0", "false", "no", "off"}:
-        return False
-    return None
-
-
-def configure_server_from_args(argv: List[str]) -> None:
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--allow-write", dest="allow_write", action="store_true")
-    parser.add_argument("--no-allow-write", dest="allow_write", action="store_false")
-    parser.add_argument("--dry-run", dest="dry_run", action="store_true")
-    parser.add_argument("--no-dry-run", dest="dry_run", action="store_false")
-    parser.add_argument("--allowed-path", dest="allowed_paths", action="append")
-    parser.set_defaults(allow_write=None, dry_run=None, allowed_paths=None)
-
-    args, remaining = parser.parse_known_args(argv[1:])
-    sys.argv = [argv[0]] + remaining
-
-    allow_write = args.allow_write
-    if allow_write is None:
-        env_value = _env_bool("MCP_ALLOW_WRITE")
-        if env_value is not None:
-            allow_write = env_value
-        else:
-            allow_write = False
-
-    dry_run = args.dry_run
-    if dry_run is None:
-        env_value = _env_bool("MCP_DRY_RUN")
-        if env_value is not None:
-            dry_run = env_value
-        else:
-            dry_run = True
-
-    allowed_paths: List[str] = []
-    env_paths = os.getenv("MCP_ALLOWED_PATHS")
-    if env_paths:
-        for part in env_paths.split(";"):
-            trimmed = part.strip()
-            if trimmed:
-                allowed_paths.append(trimmed)
-
-    if args.allowed_paths:
-        for path in args.allowed_paths:
-            trimmed = path.strip()
-            if trimmed:
-                allowed_paths.append(trimmed)
-
-    global SERVER_CONFIG
-    SERVER_CONFIG = EnforcementConfig(
-        allow_write=allow_write,
-        dry_run=dry_run,
-        allowed_paths=allowed_paths,
-    )
-
-    logger.info(
-        "Server enforcement configured: allow_write=%s dry_run=%s allowed_paths=%s",
-        SERVER_CONFIG.allow_write,
-        SERVER_CONFIG.dry_run,
-        SERVER_CONFIG.normalized_paths(),
-    )
+UNREAL_HOST = os.environ.get("UNREAL_HOST", "127.0.0.1")
+UNREAL_PORT = int(os.environ.get("UNREAL_PORT", "55557"))
+# TCP transport for MCP (separate from the Unreal connection port)
+MCP_TCP_HOST = os.environ.get("MCP_TCP_HOST", "127.0.0.1")
+MCP_TCP_PORT = int(os.environ.get("MCP_TCP_PORT", "55558"))
 
 class UnrealConnection:
-    """Connection to an Unreal Engine instance using Protocol v1.1."""
-
-    PROTOCOL_VERSION = 1.1
-    HANDSHAKE_TIMEOUT = 10.0
-    WRITE_TIMEOUT = 5.0
-    IDLE_TIMEOUT = 60.0
-    ENGINE_VERSION = "5.6.x"
-    CLIENT_VERSION = "python-mcp/1.0.0"
-
-    def __init__(self) -> None:
-        self.socket: Optional[socket.socket] = None
-        self.connected = False
-        self.session_id = str(uuid.uuid4())
-        self.capabilities: list[str] = []
-        now = time.monotonic()
-        self._last_receive = now
-        self._last_send = now
-        self.last_handshake: Optional[datetime] = None
-        self.remote_engine_version: Optional[str] = None
-        self.remote_plugin_version: Optional[str] = None
-        self.window_max: int = 16
-        self.resume_token: Optional[str] = None
-
-    def connect(self) -> bool:
-        """Connect to the Unreal Engine instance and perform handshake."""
-
-        self.disconnect()
-
-        try:
-            logger.info("Connecting to Unreal at %s:%s...", UNREAL_HOST, UNREAL_PORT)
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
-            sock.settimeout(None)
-            sock.connect((UNREAL_HOST, UNREAL_PORT))
-
-            self.socket = sock
-            self.connected = True
-            self._perform_handshake()
-            logger.info("Connected to Unreal Engine (capabilities=%s)", self.capabilities)
-            return True
-
-        except ProtocolError as exc:
-            logger.error("Protocol handshake failed: %s (%s)", exc.code, exc)
-            self.disconnect()
-            return False
-        except Exception as exc:  # pragma: no cover - defensive logging
-            logger.error("Failed to connect to Unreal: %s", exc)
-            self.disconnect()
-            return False
-
-    def disconnect(self) -> None:
-        """Disconnect from the Unreal Engine instance."""
-
-        if self.socket:
-            try:
-                self.socket.close()
-            except OSError:
-                pass
+    """Connection to an Unreal Engine instance."""
+    
+    def __init__(self):
+        """Initialize the connection."""
         self.socket = None
         self.connected = False
-
-    def _perform_handshake(self) -> None:
-        if not self.socket:
-            raise ProtocolError("INTERNAL_ERROR", "Socket not initialized.")
-
-        handshake = {
-            "type": "handshake",
-            "protocolVersion": self.PROTOCOL_VERSION,
-            "engineVersion": self.ENGINE_VERSION,
-            "pluginVersion": self.CLIENT_VERSION,
-            "sessionId": self.session_id,
-            "resumeToken": self.resume_token,
-        }
-
-        write_frame(self.socket, handshake, timeout=self.WRITE_TIMEOUT)
-        ack = read_frame(self.socket, timeout=self.HANDSHAKE_TIMEOUT)
-
-        if ack.get("type") != "handshake/ack" or not ack.get("ok", False):
-            raise ProtocolError("PROTOCOL_VERSION_MISMATCH", "Protocol handshake rejected.", {"response": ack})
-
-        self.capabilities = list(ack.get("capabilities", []))
-        now = time.monotonic()
-        self._last_send = now
-        self._last_receive = now
-        self.remote_plugin_version = ack.get("serverVersion")
-        self.last_handshake = datetime.now(timezone.utc)
-
-        if ack.get("resume"):
-            log_event(
-                "info",
-                "connection.resume",
-                "Resumed Unreal MCP session",
-                {"sessionId": self.session_id},
-            )
-
-        window_val = ack.get("windowMax")
-        if isinstance(window_val, int) and window_val > 0:
-            self.window_max = window_val
-
-        resume_token = ack.get("resumeToken")
-        if isinstance(resume_token, str) and resume_token:
-            self.resume_token = resume_token
-        else:
-            self.resume_token = None
-
-        self._send_enforcement_capabilities()
-
-    def _send_enforcement_capabilities(self) -> None:
-        if not self.socket:
-            return
-
-        config = get_server_config()
-        enforcement = {
-            "allowWrite": bool(config.allow_write),
-            "dryRun": bool(config.dry_run),
-            "allowedPaths": config.normalized_paths(),
-            "server": SERVER_IDENTITY,
-        }
-
-        payload = {
-            "type": "capabilities",
-            "ok": True,
-            "enforcement": enforcement,
-        }
-
-        try:
-            write_frame(self.socket, payload, timeout=self.WRITE_TIMEOUT)
-            self._last_send = time.monotonic()
-            logger.debug("Sent enforcement capabilities: %s", enforcement)
-        except ProtocolError as exc:
-            logger.error("Failed to send enforcement capabilities: %s", exc)
-
-    def _handle_control_message(self, message: Dict[str, Any]) -> bool:
-        if not self.socket:
-            return False
-
-        message_type = message.get("type")
-        if message_type == "ping":
-            timestamp = int(message.get("ts", current_timestamp_ms()))
+        self.lock = threading.Lock()
+        self.heartbeat_thread: Optional[threading.Thread] = None
+        self.heartbeat_stop = threading.Event()
+        self.heartbeat_interval = float(os.environ.get("UNREAL_HEARTBEAT_INTERVAL", "25"))
+        self.last_heartbeat: Optional[float] = None
+        self.last_command: Optional[str] = None
+        self.last_command_time: Optional[float] = None
+        self.last_command_result: Optional[Any] = None
+        self.last_command_error: Optional[str] = None
+    
+    def connect(self) -> bool:
+        """Connect to the Unreal Engine instance."""
+        with self.lock:
             try:
-                write_frame(self.socket, {"type": "pong", "ts": timestamp}, timeout=self.WRITE_TIMEOUT)
-                self._last_send = time.monotonic()
-                logger.debug("Responded to ping (%s)", timestamp)
-            except ProtocolError as exc:
-                logger.error("Failed to respond to ping: %s", exc)
-                raise
-            return True
+                if self.connected and self.socket:
+                    return True
+                
+                logger.info(f"Connecting to Unreal at {UNREAL_HOST}:{UNREAL_PORT}...")
+                self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self.socket.settimeout(5)  # 5 second timeout
+                
+                # Set socket options for better stability
+                self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                
+                # Set larger buffer sizes
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+                
+                self.socket.connect((UNREAL_HOST, UNREAL_PORT))
+                self.connected = True
+                self._start_heartbeat()
+                logger.info("Connected to Unreal Engine")
+                return True
+                
+            except Exception as e:
+                logger.error(f"Failed to connect to Unreal: {e}")
+                self.connected = False
+                if self.socket:
+                    try:
+                        self.socket.close()
+                    except Exception:
+                        pass
+                self.socket = None
+                return False
+    
+    def disconnect(self):
+        """Disconnect from the Unreal Engine instance."""
+        with self.lock:
+            self._stop_heartbeat()
+            if self.socket:
+                try:
+                    self.socket.close()
+                except Exception:
+                    pass
+            self.socket = None
+            self.connected = False
 
-        if message_type == "pong":
-            logger.debug("Received pong (%s)", message.get("ts"))
-            return True
-
-        return False
-
-    def _wait_for_message(self) -> Dict[str, Any]:
-        if not self.socket:
-            raise ProtocolError("READ_TIMEOUT", "Socket not connected.")
-
-        deadline = time.monotonic() + self.IDLE_TIMEOUT
-        while True:
-            remaining = max(0.0, deadline - time.monotonic())
-            message = read_frame(self.socket, timeout=remaining)
-            self._last_receive = time.monotonic()
-            if self._handle_control_message(message):
-                continue
-            return message
-
-    def send_command(
-        self,
-        command: str,
-        params: Optional[Dict[str, Any]] = None,
-        *,
-        request_id: Optional[str] = None,
-    ) -> Optional[Dict[str, Any]]:
-        """Send a command to Unreal Engine and wait for a framed response."""
-
-        params = params or {}
-        is_mutation = command in MUTATING_COMMANDS
-        request_id = request_id or str(uuid.uuid4())
-        idempotency_key = request_id
-        cached_response = DEDUP_STORE.get(idempotency_key)
-        if cached_response is not None:
-            log_event(
-                "info",
-                "dedup.hit",
-                "Returning cached Unreal MCP response",
-                request_id=request_id,
-                session_id=self.session_id,
-                fields={"tool": command},
-                ts_ms=current_timestamp_ms(),
-            )
-            return deepcopy(cached_response)
-        start_time = time.time()
-        start_ts_ms = start_time * 1000.0
-
-        if is_mutation:
-            config = get_server_config()
-            if not config.allow_write and command != "sc.status":
-                error_payload = {
-                    "ok": False,
-                    "error": {
-                        "code": "WRITE_NOT_ALLOWED",
-                        "message": "Write operations are disabled (allowWrite=false)",
-                        "details": {"tool": command},
-                    },
-                    "audit": {
-                        "mutation": True,
-                        "dryRun": True,
-                        "executed": False,
-                        "actions": [],
-                    },
-                }
-                DEDUP_STORE.put(idempotency_key, deepcopy(error_payload))
-                self._emit_audit(command, params, error_payload)
-                return error_payload
-
-        if not self.connected or not self.socket:
-            if not self.connect():
-                logger.error("Failed to connect to Unreal Engine for command")
-                return None
-
-        payload = {
-            "type": command,
-            "params": params,
-            "requestId": request_id,
-            "idempotencyKey": idempotency_key,
-            "meta": {"requestId": request_id, "ts": start_ts_ms},
-        }
-
+    def receive_full_response(self, sock, buffer_size=4096) -> Dict[str, Any]:
+        """Receive newline-delimited JSON responses, skipping heartbeats if present."""
+        buffer = ""
+        sock.settimeout(10)  # Give a bit more time in case of heartbeats
         try:
-            write_frame(self.socket, payload, timeout=self.WRITE_TIMEOUT)
-            self._last_send = time.monotonic()
-            response = self._wait_for_message()
-            logger.debug("Received response payload: %s", response)
-            duration_ms = (time.time() - start_time) * 1000.0
-            if isinstance(response, dict):
-                meta = response.setdefault("meta", {})
-                meta.setdefault("requestId", request_id)
-                meta["serverTs"] = start_ts_ms
-                meta["durMs"] = duration_ms
-                fields = {
-                    "tool": command,
-                    "ok": bool(response.get("ok", False)),
-                    "durMs": duration_ms,
+            while True:
+                chunk = sock.recv(buffer_size)
+                if not chunk:
+                    break
+
+                buffer += chunk.decode('utf-8')
+
+                # Process any complete newline-delimited messages
+                while '\n' in buffer:
+                    raw_message, buffer = buffer.split('\n', 1)
+                    raw_message = raw_message.strip()
+                    if not raw_message:
+                        continue
+
+                    try:
+                        message = json.loads(raw_message)
+                    except json.JSONDecodeError:
+                        # Put the data back and wait for more bytes
+                        buffer = raw_message + ("\n" + buffer if buffer else "")
+                        logger.debug("Received partial JSON message, waiting for more data...")
+                        break
+                    
+                    # Skip protocol-level messages like heartbeats
+                    if isinstance(message, dict) and message.get("type") == "heartbeat":
+                        logger.debug("Received heartbeat from Unreal MCP plugin")
+                        continue
+
+                    logger.info(f"Received complete response from Unreal ({len(raw_message)} bytes)")
+                    return message
+
+            # If connection closed but we still have buffered data, try to parse it
+            if buffer.strip():
+                try:
+                    message = json.loads(buffer)
+                    logger.info(f"Received response from Unreal after socket closed ({len(buffer)} bytes)")
+                    return message
+                except Exception:
+                    pass
+
+            raise Exception("Connection closed before receiving a valid response")
+        except socket.timeout:
+            logger.warning("Socket timeout during receive")
+            if buffer.strip():
+                try:
+                    message = json.loads(buffer)
+                    logger.info(f"Using partial response after timeout ({len(buffer)} bytes)")
+                    return message
+                except Exception:
+                    pass
+            raise Exception("Timeout receiving Unreal response")
+        except Exception as e:
+            logger.error(f"Error during receive: {str(e)}")
+            raise
+    
+    def send_command(self, command: str, params: Dict[str, Any] = None, track: bool = True) -> Optional[Dict[str, Any]]:
+        """Send a command to Unreal Engine and get the response."""
+        with self.lock:
+            if not self.connected:
+                if not self.connect():
+                    logger.error("Failed to connect to Unreal Engine for command")
+                    return None
+            
+            try:
+                # MCPGameProject version expects "command" field
+                command_obj = {
+                    "command": command,  # MCPGameProject plugin expects "command" field
+                    "params": params or {}
                 }
-                if isinstance(response.get("error"), dict):
-                    code = response["error"].get("code")
-                    if code:
-                        fields["errorCode"] = code
-                log_metric("tool_duration_ms", fields)
-                log_metric("tool_calls_total", {k: fields[k] for k in ("tool", "ok") if k in fields} | ({"errorCode": fields["errorCode"]} if "errorCode" in fields else {}))
-                log_event(
-                    "info" if response.get("ok") else "error",
-                    f"tool.{command}",
-                    f"Tool {command} completed",
-                    request_id=request_id,
-                    session_id=self.session_id,
-                    fields=fields,
-                    ts_ms=start_ts_ms,
-                )
-                DEDUP_STORE.put(idempotency_key, deepcopy(response))
-            if is_mutation and response is not None:
-                self._emit_audit(command, params, response)
-            return response
+                
+                # Send with newline terminator as required by Unreal
+                command_json = json.dumps(command_obj) + '\n'
+                logger.info(f"Sending command: {command_json.strip()}")
+                self.socket.sendall(command_json.encode('utf-8'))
+                
+                # Read response using improved handler
+                response = self.receive_full_response(self.socket)
+                
+                # Track last command state
+                if track:
+                    self.last_command = command
+                    self.last_command_time = time.time()
+                    self.last_command_result = response
+                    self.last_command_error = None
+                
+                # Log complete response for debugging
+                logger.info(f"Complete response from Unreal: {response}")
+                
+                # Check for both error formats: {"status": "error", ...} and {"success": false, ...}
+                if response.get("status") == "error":
+                    error_message = response.get("error") or response.get("message", "Unknown Unreal error")
+                    logger.error(f"Unreal error (status=error): {error_message}")
+                    # We want to preserve the original error structure but ensure error is accessible
+                    if "error" not in response:
+                        response["error"] = error_message
+                    if track:
+                        self.last_command_error = error_message
+                elif response.get("success") is False:
+                    # This format uses {"success": false, "error": "message"} or {"success": false, "message": "message"}
+                    error_message = response.get("error") or response.get("message", "Unknown Unreal error")
+                    logger.error(f"Unreal error (success=false): {error_message}")
+                    if track:
+                        self.last_command_error = error_message
+                    # Convert to the standard format expected by higher layers
+                    response = {
+                        "status": "error",
+                        "error": error_message
+                    }
+                
+                return response
+                
+            except Exception as e:
+                logger.error(f"Error sending command: {e}")
+                if track:
+                    self.last_command = command
+                    self.last_command_time = time.time()
+                    self.last_command_result = None
+                    self.last_command_error = str(e)
+                # Always reset connection state on any error
+                self.connected = False
+                try:
+                    self.socket.close()
+                except Exception:
+                    pass
+                self.socket = None
+                return {
+                    "status": "error",
+                    "error": str(e)
+                }
 
-        except ProtocolError as exc:
-            logger.error("Protocol error while communicating with Unreal: %s (%s)", exc.code, exc)
-            error_payload = exc.to_dict()
-            if is_mutation:
-                self._emit_audit(command, params, error_payload)
-            self.disconnect()
-            log_event(
-                "error",
-                f"tool.{command}",
-                f"Protocol error for {command}: {exc.code}",
-                request_id=request_id,
-                session_id=self.session_id,
-                fields={"errorCode": exc.code, "durMs": (time.time() - start_time) * 1000.0},
-                ts_ms=start_ts_ms,
-            )
-            DEDUP_STORE.put(idempotency_key, deepcopy(error_payload))
-            return error_payload
-        except Exception as exc:  # pragma: no cover - defensive logging
-            logger.error("Unexpected error while sending command: %s", exc)
-            self.disconnect()
-            error_payload = {
-                "ok": False,
-                "error": {
-                    "code": "INTERNAL_ERROR",
-                    "message": str(exc),
-                    "details": {},
-                },
-            }
-            if is_mutation:
-                self._emit_audit(command, params, error_payload)
-            log_event(
-                "error",
-                f"tool.{command}",
-                f"Unexpected error for {command}",
-                request_id=request_id,
-                session_id=self.session_id,
-                fields={"error": str(exc), "durMs": (time.time() - start_time) * 1000.0},
-                ts_ms=start_ts_ms,
-            )
-            DEDUP_STORE.put(idempotency_key, deepcopy(error_payload))
-            return error_payload
-
-    def _emit_audit(self, command: str, params: Dict[str, Any], response: Dict[str, Any]) -> None:
-        if command not in MUTATING_COMMANDS:
+    def _start_heartbeat(self):
+        """Start background heartbeat sender to keep the connection alive."""
+        if self.heartbeat_interval <= 0:
+            return
+        if self.heartbeat_thread and self.heartbeat_thread.is_alive():
             return
 
-        config = get_server_config()
+        self.heartbeat_stop.clear()
 
-        try:
-            encoded_params = json.dumps(params, sort_keys=True, separators=(",", ":"))
-            params_digest = hashlib.sha256(encoded_params.encode("utf-8")).hexdigest()[:12]
-        except (TypeError, ValueError):
-            params_digest = "unserializable"
+        def _loop():
+            while not self.heartbeat_stop.wait(self.heartbeat_interval):
+                try:
+                    result = self.send_command("ping", {}, track=False)
+                    self.last_heartbeat = time.time()
+                    logger.debug(f"Heartbeat ping result: {result}")
+                except Exception as hb_err:
+                    logger.warning(f"Heartbeat failed: {hb_err}")
+                    self.last_heartbeat = None
+        self.heartbeat_thread = threading.Thread(target=_loop, name="UnrealMCPHeartbeat", daemon=True)
+        self.heartbeat_thread.start()
 
-        audit_info = response.get("audit") if isinstance(response, dict) else None
-        dry_run = config.dry_run
-        executed = False
-        if isinstance(audit_info, dict):
-            dry_run = bool(audit_info.get("dryRun", dry_run))
-            executed = bool(audit_info.get("executed", False))
+    def _stop_heartbeat(self):
+        """Stop the heartbeat thread."""
+        if self.heartbeat_thread and self.heartbeat_thread.is_alive():
+            self.heartbeat_stop.set()
+            self.heartbeat_thread.join(timeout=2)
+        self.heartbeat_thread = None
 
-        entry = {
-            "ts": datetime.now(timezone.utc).isoformat(),
-            "tool": command,
-            "mutation": True,
-            "dryRun": dry_run,
-            "executed": executed,
-            "paramsDigest": params_digest,
-            "ok": bool(response.get("ok", False)) if isinstance(response, dict) else False,
+    def status(self) -> Dict[str, Any]:
+        """Return current connection and heartbeat status."""
+        return {
+            "connected": self.connected,
+            "heartbeat_interval": self.heartbeat_interval,
+            "last_heartbeat": self.last_heartbeat,
+            "heartbeat_running": bool(self.heartbeat_thread and self.heartbeat_thread.is_alive()),
+            "last_command": self.last_command,
+            "last_command_time": self.last_command_time,
+            "last_command_error": self.last_command_error,
+            "last_command_result": self.last_command_result,
         }
-
-        try:
-            AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
-            with AUDIT_LOG.open("a", encoding="utf-8") as handle:
-                json.dump(entry, handle)
-                handle.write("\n")
-        except Exception as exc:  # pragma: no cover - defensive logging
-            logger.error("Failed to write audit entry: %s", exc)
 
 # Global connection state
 _unreal_connection: UnrealConnection = None
@@ -546,27 +286,35 @@ def get_unreal_connection() -> Optional[UnrealConnection]:
             if not _unreal_connection.connect():
                 logger.warning("Could not connect to Unreal Engine")
                 _unreal_connection = None
-
+            else:
+                # Connection established; logging covers this event
+                pass
+        
         return _unreal_connection
     except Exception as e:
-        logger.error(f"Error getting Unreal connection: {e}")
+        logger.exception(f"Error getting Unreal connection: {e}")
         return None
+
+def shutdown_server(exit_code: int = 0):
+    """Gracefully shut down the MCP server process."""
+    global _unreal_connection
+    logger.info("Shutdown requested for Unreal MCP server")
+    if _unreal_connection:
+        try:
+            _unreal_connection.disconnect()
+        except Exception as disconnect_err:
+            logger.warning(f"Error while disconnecting: {disconnect_err}")
+        _unreal_connection = None
+    sys.exit(exit_code)
 
 @asynccontextmanager
 async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
     """Handle server startup and shutdown."""
     global _unreal_connection
-    logger.info("UnrealMCP server starting up")
-    try:
-        _unreal_connection = get_unreal_connection()
-        if _unreal_connection:
-            logger.info("Connected to Unreal Engine on startup")
-        else:
-            logger.warning("Could not connect to Unreal Engine on startup")
-    except Exception as e:
-        logger.error(f"Error connecting to Unreal Engine on startup: {e}")
-        _unreal_connection = None
-    
+    logger.info("UnrealMCP server starting up (lazy Unreal connection)")
+    # Do not attempt to connect to Unreal here; connect lazily on demand.
+    _unreal_connection = None
+
     try:
         yield {}
     finally:
@@ -578,7 +326,6 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
 # Initialize server
 mcp = FastMCP(
     "UnrealMCP",
-    description="Unreal Engine integration via Model Context Protocol",
     lifespan=server_lifespan
 )
 
@@ -588,15 +335,13 @@ from tools.blueprint_tools import register_blueprint_tools
 from tools.node_tools import register_blueprint_node_tools
 from tools.project_tools import register_project_tools
 from tools.umg_tools import register_umg_tools
-from server import register_server_tools
 
 # Register tools
 register_editor_tools(mcp)
 register_blueprint_tools(mcp)
 register_blueprint_node_tools(mcp)
 register_project_tools(mcp)
-register_umg_tools(mcp)
-register_server_tools(mcp)
+register_umg_tools(mcp)  
 
 @mcp.prompt()
 def info():
@@ -692,6 +437,17 @@ def info():
 
 # Run the server
 if __name__ == "__main__":
-    configure_server_from_args(sys.argv)
-    logger.info("Starting MCP server with stdio transport")
-    mcp.run(transport='stdio')
+    logger.info("Starting MCP server")
+
+    # Handle Ctrl+C cleanly
+    signal.signal(signal.SIGINT, lambda *_: shutdown_server(0))
+
+    try:
+        if hasattr(mcp, "run_tcp"):
+            logger.info(f"Starting MCP TCP transport on {MCP_TCP_HOST}:{MCP_TCP_PORT}")
+            mcp.run_tcp(host=MCP_TCP_HOST, port=MCP_TCP_PORT)
+        else:
+            logger.warning("FastMCP 'run_tcp' not available; starting HTTP transport instead")
+            mcp.run(transport="http", host=MCP_TCP_HOST, port=MCP_TCP_PORT)
+    except KeyboardInterrupt:
+        shutdown_server(0)
